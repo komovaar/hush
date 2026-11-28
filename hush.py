@@ -4,6 +4,7 @@ hush — Manual low-power mode toggle for Linux laptops (HP OMEN 16 / GNOME Wayl
 
 Usage:
     hush status
+    hush watch [--interval 2]
     hush on [--brightness 25] [--no-display] [--no-cpu]
     hush off
     hush toggle
@@ -16,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 STATE_DIR = Path.home() / ".local" / "state" / "hush"
@@ -159,10 +161,7 @@ def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
 
 
-def cmd_status(_args: argparse.Namespace) -> int:
-    state = load_state()
-    active_str = "ON" if state.get("active") else "OFF"
-
+def get_power_info() -> dict:
     bat_status = read_text(BAT_DIR / "status") or "Unknown"
     bat_cap = read_text(BAT_DIR / "capacity") or "?"
     power_uw = read_text(BAT_DIR / "power_now")
@@ -176,10 +175,29 @@ def cmd_status(_args: argparse.Namespace) -> int:
         e_full = int(energy_full_uwh) / 1e6
         if bat_status == "Discharging":
             hrs = e_now / power_w
-            eta_str = f" (~{hrs:.1f}h remaining)"
+            eta_str = f"~{hrs:.1f}h remaining"
         elif bat_status == "Charging":
             hrs = max(0.0, (e_full - e_now) / power_w)
-            eta_str = f" (~{hrs * 60:.0f}m to full)"
+            eta_str = f"~{hrs * 60:.0f}m to full"
+
+    return {
+        "status": bat_status,
+        "capacity": bat_cap,
+        "power_w": power_w,
+        "eta": eta_str,
+    }
+
+
+def format_power_line(info: dict) -> str:
+    w_str = f"{info['power_w']:.2f} W" if info["power_w"] is not None else "n/a"
+    eta = f" ({info['eta']})" if info["eta"] else ""
+    return f"{w_str} [{info['status']}, {info['capacity']}%{eta}]"
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    state = load_state()
+    active_str = "ON" if state.get("active") else "OFF"
+    info = get_power_info()
 
     boost = read_text(BOOST_FILE)
     gov = read_text(GOV_FILE) or "?"
@@ -190,11 +208,36 @@ def cmd_status(_args: argparse.Namespace) -> int:
     mode = get_display_mode() or "n/a"
 
     print(f"Hush Mode      : {active_str}")
-    print(f"Battery        : {bat_cap}% ({bat_status})" + (f" | {power_w:.2f} W{eta_str}" if power_w is not None else ""))
+    print(f"Power Usage    : {format_power_line(info)}")
     print(f"CPU Boost      : {'ON' if boost == '1' else 'OFF' if boost == '0' else '?'}  (governor={gov}, epp={epp})")
     print(f"Tuned Profile  : {tuned}")
     print(f"Display        : {mode} | Brightness: {br_str}")
     return 0
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    interval = max(0.5, args.interval)
+    samples: list[float] = []
+    print("Watching power usage (Ctrl+C to stop)...")
+    try:
+        while True:
+            info = get_power_info()
+            w = info["power_w"]
+            if w is not None:
+                samples.append(w)
+                avg_w = sum(samples) / len(samples)
+                min_w = min(samples)
+                max_w = max(samples)
+                stats = f" | avg {avg_w:.2f} W (min {min_w:.2f}, max {max_w:.2f})"
+            else:
+                stats = ""
+            line = f"\rPower: {format_power_line(info)}{stats}   "
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print()
+        return 0
 
 
 def cmd_on(args: argparse.Namespace) -> int:
@@ -228,7 +271,7 @@ def cmd_on(args: argparse.Namespace) -> int:
                 print(f"  [ok] Brightness -> {args.brightness}%")
 
     save_state(state)
-    print("Done.")
+    print(f"Power Usage    : {format_power_line(get_power_info())}")
     return 0
 
 
@@ -256,7 +299,7 @@ def cmd_off(_args: argparse.Namespace) -> int:
 
     state["active"] = False
     save_state(state)
-    print("Done.")
+    print(f"Power Usage    : {format_power_line(get_power_info())}")
     return 0
 
 
@@ -276,6 +319,9 @@ def main() -> int:
 
     sub.add_parser("status", help="Show current power, CPU, and display status")
 
+    p_watch = sub.add_parser("watch", aliases=["power"], help="Live-monitor power usage")
+    p_watch.add_argument("--interval", type=float, default=2.0, help="Refresh interval in seconds (default: 2.0)")
+
     p_on = sub.add_parser("on", help="Enable low-power mode")
     p_on.add_argument("--brightness", type=int, default=25, help="Target brightness %% (default: 25)")
     p_on.add_argument("--no-display", action="store_true", help="Skip display refresh rate & brightness changes")
@@ -291,6 +337,8 @@ def main() -> int:
     args = parser.parse_args()
     handlers = {
         "status": cmd_status,
+        "watch": cmd_watch,
+        "power": cmd_watch,
         "on": cmd_on,
         "off": cmd_off,
         "toggle": cmd_toggle,
