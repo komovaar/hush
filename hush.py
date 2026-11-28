@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""
+hush — Manual low-power mode toggle for Linux laptops (HP OMEN 16 / GNOME Wayland).
+
+Usage:
+    hush status
+    hush on [--brightness 25] [--no-display] [--no-cpu]
+    hush off
+    hush toggle
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".local" / "state" / "hush"
+STATE_FILE = STATE_DIR / "state.json"
+
+BAT_DIR = Path("/sys/class/power_supply/BAT0")
+BOOST_FILE = Path("/sys/devices/system/cpu/cpufreq/boost")
+GOV_FILE = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+EPP_FILE = Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
+BACKLIGHT_DIR = Path("/sys/class/backlight/amdgpu_bl1")
+
+DEFAULT_MONITOR = "eDP-1"
+LOW_MODE = "1920x1200@60.000"
+HIGH_MODE = "1920x1200@144.000"
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def write_sysfs(path: Path, value: str) -> bool:
+    """Write to a sysfs file, falling back to sudo tee if needed."""
+    try:
+        path.write_text(f"{value}\n")
+        return True
+    except PermissionError:
+        res = subprocess.run(
+            ["sudo", "tee", str(path)],
+            input=f"{value}\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        if res.returncode != 0:
+            print(f"  [warn] Failed to write {path}: {res.stderr.strip()}", file=sys.stderr)
+            return False
+        return True
+    except OSError as e:
+        print(f"  [warn] Cannot write {path}: {e}", file=sys.stderr)
+        return False
+
+
+def run_cmd(cmd: list[str], capture: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def get_tuned_profile() -> str | None:
+    if not shutil.which("tuned-adm"):
+        return None
+    res = run_cmd(["tuned-adm", "active"])
+    if res.returncode == 0:
+        # "Current active profile: balanced"
+        m = re.search(r"Current active profile:\s*(\S+)", res.stdout)
+        if m:
+            return m.group(1)
+    return None
+
+
+def set_tuned_profile(profile: str) -> bool:
+    if not shutil.which("tuned-adm"):
+        return False
+    res = run_cmd(["tuned-adm", "profile", profile])
+    if res.returncode != 0:
+        res = run_cmd(["sudo", "tuned-adm", "profile", profile])
+    if res.returncode != 0:
+        print(f"  [warn] tuned-adm failed: {res.stderr.strip()}", file=sys.stderr)
+        return False
+    return True
+
+
+def get_display_mode(monitor: str = DEFAULT_MONITOR) -> str | None:
+    if not shutil.which("gdctl"):
+        return None
+    res = run_cmd(["gdctl", "show"])
+    if res.returncode != 0:
+        return None
+    # Look for current mode line under monitor, e.g. "1920x1200@144.000"
+    m = re.search(r"(\d+x\d+@[\d.]+(?:\+vrr)?)", res.stdout)
+    return m.group(1) if m else None
+
+
+def set_display_mode(mode: str, monitor: str = DEFAULT_MONITOR) -> bool:
+    if not shutil.which("gdctl"):
+        print("  [warn] gdctl not found; skipping refresh rate change.", file=sys.stderr)
+        return False
+    res = run_cmd([
+        "gdctl", "set",
+        "--logical-monitor", "--primary",
+        "--monitor", monitor,
+        "--mode", mode,
+    ])
+    if res.returncode != 0:
+        print(f"  [warn] gdctl failed: {res.stderr.strip()}", file=sys.stderr)
+        return False
+    return True
+
+
+def get_brightness() -> tuple[int, int] | None:
+    cur = read_text(BACKLIGHT_DIR / "brightness")
+    mx = read_text(BACKLIGHT_DIR / "max_brightness")
+    if cur is not None and mx is not None:
+        return int(cur), int(mx)
+    return None
+
+
+def set_brightness_percent(pct: int) -> bool:
+    br = get_brightness()
+    if not br:
+        return False
+    _, mx = br
+    pct = max(5, min(100, pct))
+    target = int(mx * pct / 100)
+    return write_sysfs(BACKLIGHT_DIR / "brightness", str(target))
+
+
+def set_brightness_raw(val: int) -> bool:
+    if not (BACKLIGHT_DIR / "brightness").exists():
+        return False
+    return write_sysfs(BACKLIGHT_DIR / "brightness", str(val))
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text())
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {"active": False}
+
+
+def save_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n")
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    state = load_state()
+    active_str = "ON" if state.get("active") else "OFF"
+
+    bat_status = read_text(BAT_DIR / "status") or "Unknown"
+    bat_cap = read_text(BAT_DIR / "capacity") or "?"
+    power_uw = read_text(BAT_DIR / "power_now")
+    energy_uwh = read_text(BAT_DIR / "energy_now")
+    energy_full_uwh = read_text(BAT_DIR / "energy_full")
+
+    power_w = int(power_uw) / 1e6 if power_uw and power_uw.isdigit() else None
+    eta_str = ""
+    if power_w and power_w > 0.1 and energy_uwh and energy_full_uwh:
+        e_now = int(energy_uwh) / 1e6
+        e_full = int(energy_full_uwh) / 1e6
+        if bat_status == "Discharging":
+            hrs = e_now / power_w
+            eta_str = f" (~{hrs:.1f}h remaining)"
+        elif bat_status == "Charging":
+            hrs = max(0.0, (e_full - e_now) / power_w)
+            eta_str = f" (~{hrs * 60:.0f}m to full)"
+
+    boost = read_text(BOOST_FILE)
+    gov = read_text(GOV_FILE) or "?"
+    epp = read_text(EPP_FILE) or "?"
+    tuned = get_tuned_profile() or "n/a"
+    br = get_brightness()
+    br_str = f"{round(100 * br[0] / br[1])}%" if br else "n/a"
+    mode = get_display_mode() or "n/a"
+
+    print(f"Hush Mode      : {active_str}")
+    print(f"Battery        : {bat_cap}% ({bat_status})" + (f" | {power_w:.2f} W{eta_str}" if power_w is not None else ""))
+    print(f"CPU Boost      : {'ON' if boost == '1' else 'OFF' if boost == '0' else '?'}  (governor={gov}, epp={epp})")
+    print(f"Tuned Profile  : {tuned}")
+    print(f"Display        : {mode} | Brightness: {br_str}")
+    return 0
+
+
+def cmd_on(args: argparse.Namespace) -> int:
+    state = load_state()
+    if not state.get("active"):
+        br = get_brightness()
+        state = {
+            "active": True,
+            "prev_boost": read_text(BOOST_FILE) or "1",
+            "prev_tuned": get_tuned_profile() or "balanced",
+            "prev_brightness": br[0] if br else None,
+            "prev_mode": get_display_mode() or HIGH_MODE,
+        }
+    else:
+        state["active"] = True
+
+    print("Enabling low-power mode...")
+
+    if not args.no_cpu:
+        if BOOST_FILE.exists():
+            if write_sysfs(BOOST_FILE, "0"):
+                print("  [ok] CPU Turbo Boost -> OFF")
+        if set_tuned_profile("powersave"):
+            print("  [ok] Tuned profile -> powersave")
+
+    if not args.no_display:
+        if set_display_mode(LOW_MODE):
+            print(f"  [ok] Display -> {LOW_MODE}")
+        if args.brightness is not None:
+            if set_brightness_percent(args.brightness):
+                print(f"  [ok] Brightness -> {args.brightness}%")
+
+    save_state(state)
+    print("Done.")
+    return 0
+
+
+def cmd_off(_args: argparse.Namespace) -> int:
+    state = load_state()
+    print("Disabling low-power mode (restoring previous settings)...")
+
+    prev_boost = state.get("prev_boost", "1")
+    if BOOST_FILE.exists():
+        if write_sysfs(BOOST_FILE, prev_boost):
+            print(f"  [ok] CPU Turbo Boost -> {'ON' if prev_boost == '1' else 'OFF'}")
+
+    prev_tuned = state.get("prev_tuned", "balanced")
+    if set_tuned_profile(prev_tuned):
+        print(f"  [ok] Tuned profile -> {prev_tuned}")
+
+    prev_mode = state.get("prev_mode", HIGH_MODE)
+    if set_display_mode(prev_mode):
+        print(f"  [ok] Display -> {prev_mode}")
+
+    prev_br = state.get("prev_brightness")
+    if prev_br is not None:
+        if set_brightness_raw(int(prev_br)):
+            print("  [ok] Brightness -> restored")
+
+    state["active"] = False
+    save_state(state)
+    print("Done.")
+    return 0
+
+
+def cmd_toggle(args: argparse.Namespace) -> int:
+    state = load_state()
+    if state.get("active"):
+        return cmd_off(args)
+    return cmd_on(args)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="hush",
+        description="Manual low-power mode toggle for Linux laptops.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="Show current power, CPU, and display status")
+
+    p_on = sub.add_parser("on", help="Enable low-power mode")
+    p_on.add_argument("--brightness", type=int, default=25, help="Target brightness %% (default: 25)")
+    p_on.add_argument("--no-display", action="store_true", help="Skip display refresh rate & brightness changes")
+    p_on.add_argument("--no-cpu", action="store_true", help="Skip CPU boost & tuned profile changes")
+
+    sub.add_parser("off", help="Disable low-power mode and restore previous settings")
+
+    p_tog = sub.add_parser("toggle", help="Toggle low-power mode on/off")
+    p_tog.add_argument("--brightness", type=int, default=25, help="Target brightness %% when turning on (default: 25)")
+    p_tog.add_argument("--no-display", action="store_true", help="Skip display changes when turning on")
+    p_tog.add_argument("--no-cpu", action="store_true", help="Skip CPU changes when turning on")
+
+    args = parser.parse_args()
+    handlers = {
+        "status": cmd_status,
+        "on": cmd_on,
+        "off": cmd_off,
+        "toggle": cmd_toggle,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
