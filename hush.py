@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-hush — Manual low-power mode toggle for Linux laptops (HP OMEN 16 / GNOME Wayland).
+hush — Make your OMEN hush. Manual low-power mode toggle for Linux laptops.
 
 Usage:
     hush status
     hush watch [--interval 2]
-    hush on [--brightness 25] [--no-display] [--no-cpu]
-    hush off
+    hush on [--brightness 25] [--gpu] [--no-display] [--no-cpu]
+    hush off [--gpu]
     hush toggle
+    hush gpu [integrated|hybrid]
 """
 
 import argparse
@@ -93,6 +94,33 @@ def set_tuned_profile(profile: str) -> bool:
     if res.returncode != 0:
         print(f"  [warn] tuned-adm failed: {res.stderr.strip()}", file=sys.stderr)
         return False
+    return True
+
+
+def get_gpu_mode() -> str | None:
+    if not shutil.which("supergfxctl"):
+        return None
+    res = run_cmd(["supergfxctl", "-g"])
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return None
+
+
+def set_gpu_mode(mode: str) -> bool:
+    if not shutil.which("supergfxctl"):
+        print("  [warn] supergfxctl not found; skipping GPU mode change.", file=sys.stderr)
+        return False
+    # supergfxctl expects capitalized mode names: Integrated, Hybrid, AsusMuxDgpu, etc.
+    norm = mode.strip().capitalize()
+    current = get_gpu_mode()
+    if current and current.lower() == norm.lower():
+        print(f"  [ok] GPU mode already {current}")
+        return True
+    res = run_cmd(["supergfxctl", "-m", norm])
+    if res.returncode != 0:
+        print(f"  [warn] supergfxctl failed: {res.stderr.strip() or res.stdout.strip()}", file=sys.stderr)
+        return False
+    print(f"  [ok] GPU mode -> {norm} (log out and back in to apply)")
     return True
 
 
@@ -203,6 +231,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
     gov = read_text(GOV_FILE) or "?"
     epp = read_text(EPP_FILE) or "?"
     tuned = get_tuned_profile() or "n/a"
+    gpu_mode = get_gpu_mode() or "n/a"
     br = get_brightness()
     br_str = f"{round(100 * br[0] / br[1])}%" if br else "n/a"
     mode = get_display_mode() or "n/a"
@@ -210,6 +239,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
     print(f"Hush Mode      : {active_str}")
     print(f"Power Usage    : {format_power_line(info)}")
     print(f"CPU Boost      : {'ON' if boost == '1' else 'OFF' if boost == '0' else '?'}  (governor={gov}, epp={epp})")
+    print(f"GPU Mode       : {gpu_mode}")
     print(f"Tuned Profile  : {tuned}")
     print(f"Display        : {mode} | Brightness: {br_str}")
     return 0
@@ -270,12 +300,16 @@ def cmd_on(args: argparse.Namespace) -> int:
             if set_brightness_percent(args.brightness):
                 print(f"  [ok] Brightness -> {args.brightness}%")
 
+    if args.gpu:
+        state["prev_gpu"] = get_gpu_mode() or "Hybrid"
+        set_gpu_mode("Integrated")
+
     save_state(state)
     print(f"Power Usage    : {format_power_line(get_power_info())}")
     return 0
 
 
-def cmd_off(_args: argparse.Namespace) -> int:
+def cmd_off(args: argparse.Namespace) -> int:
     state = load_state()
     print("Disabling low-power mode (restoring previous settings)...")
 
@@ -297,10 +331,25 @@ def cmd_off(_args: argparse.Namespace) -> int:
         if set_brightness_raw(int(prev_br)):
             print("  [ok] Brightness -> restored")
 
+    if getattr(args, "gpu", False) or state.get("prev_gpu"):
+        prev_gpu = state.pop("prev_gpu", "Hybrid")
+        set_gpu_mode(prev_gpu)
+
     state["active"] = False
     save_state(state)
     print(f"Power Usage    : {format_power_line(get_power_info())}")
     return 0
+
+
+def cmd_gpu(args: argparse.Namespace) -> int:
+    if not args.mode:
+        mode = get_gpu_mode()
+        if mode is None:
+            print("GPU Mode       : n/a (supergfxctl not installed or supergfxd not running)")
+            return 1
+        print(f"GPU Mode       : {mode}")
+        return 0
+    return 0 if set_gpu_mode(args.mode) else 1
 
 
 def cmd_toggle(args: argparse.Namespace) -> int:
@@ -313,26 +362,32 @@ def cmd_toggle(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="hush",
-        description="Manual low-power mode toggle for Linux laptops.",
+        description="Make your OMEN hush. Manual low-power mode toggle for Linux laptops.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("status", help="Show current power, CPU, and display status")
+    sub.add_parser("status", help="Show current power, CPU, GPU, and display status")
 
     p_watch = sub.add_parser("watch", aliases=["power"], help="Live-monitor power usage")
     p_watch.add_argument("--interval", type=float, default=2.0, help="Refresh interval in seconds (default: 2.0)")
 
     p_on = sub.add_parser("on", help="Enable low-power mode")
     p_on.add_argument("--brightness", type=int, default=25, help="Target brightness %% (default: 25)")
+    p_on.add_argument("--gpu", action="store_true", help="Also switch GPU to Integrated via supergfxctl (requires logout)")
     p_on.add_argument("--no-display", action="store_true", help="Skip display refresh rate & brightness changes")
     p_on.add_argument("--no-cpu", action="store_true", help="Skip CPU boost & tuned profile changes")
 
-    sub.add_parser("off", help="Disable low-power mode and restore previous settings")
+    p_off = sub.add_parser("off", help="Disable low-power mode and restore previous settings")
+    p_off.add_argument("--gpu", action="store_true", help="Also restore GPU to Hybrid via supergfxctl (requires logout)")
 
     p_tog = sub.add_parser("toggle", help="Toggle low-power mode on/off")
     p_tog.add_argument("--brightness", type=int, default=25, help="Target brightness %% when turning on (default: 25)")
+    p_tog.add_argument("--gpu", action="store_true", help="Also switch GPU mode via supergfxctl")
     p_tog.add_argument("--no-display", action="store_true", help="Skip display changes when turning on")
     p_tog.add_argument("--no-cpu", action="store_true", help="Skip CPU changes when turning on")
+
+    p_gpu = sub.add_parser("gpu", help="Show or switch GPU mode via supergfxctl")
+    p_gpu.add_argument("mode", nargs="?", choices=["integrated", "hybrid"], help="Target GPU mode")
 
     args = parser.parse_args()
     handlers = {
@@ -342,6 +397,7 @@ def main() -> int:
         "on": cmd_on,
         "off": cmd_off,
         "toggle": cmd_toggle,
+        "gpu": cmd_gpu,
     }
     return handlers[args.command](args)
 
