@@ -1,6 +1,7 @@
+### hush
 A lightweight, zero-dependency CLI utility to manually toggle low-power mode on Linux (tailored for HP OMEN 16/Fedora GNOME Wayland).
 
-# What It Toggles
+ What It Toggles
 
 When you run `hush on`, it saves your current settings to `~/.local/state/hush/state.json` and applies:
 - **CPU Turbo Boost:** `OFF` (`/sys/devices/system/cpu/cpufreq/boost`)
