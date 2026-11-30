@@ -1,0 +1,7 @@
+{
+  "uuid": "hush@komovaar",
+  "name": "Hush Power Monitor",
+  "description": "Displays live power usage in the top bar with a breakdown and quick hush toggle.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "version": 1
+}

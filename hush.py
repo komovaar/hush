@@ -9,6 +9,7 @@ Usage:
     hush off [--gpu]
     hush toggle
     hush gpu [integrated|hybrid]
+    hush bar [install|uninstall|enable|disable|status]
 """
 
 import argparse
@@ -23,6 +24,10 @@ from pathlib import Path
 
 STATE_DIR = Path.home() / ".local" / "state" / "hush"
 STATE_FILE = STATE_DIR / "state.json"
+
+EXT_UUID = "hush@komovaar"
+EXT_SRC_DIR = Path(__file__).resolve().parent / "gnome-extension" / EXT_UUID
+EXT_DST_DIR = Path.home() / ".local" / "share" / "gnome-shell" / "extensions" / EXT_UUID
 
 BAT_DIR = Path("/sys/class/power_supply/BAT0")
 BOOST_FILE = Path("/sys/devices/system/cpu/cpufreq/boost")
@@ -359,6 +364,63 @@ def cmd_toggle(args: argparse.Namespace) -> int:
     return cmd_on(args)
 
 
+def cmd_bar(args: argparse.Namespace) -> int:
+    action = args.action
+    has_gnome_ext = shutil.which("gnome-extensions") is not None
+
+    if action == "install":
+        if not EXT_SRC_DIR.exists():
+            print(f"  [error] Extension source not found: {EXT_SRC_DIR}", file=sys.stderr)
+            return 1
+        EXT_DST_DIR.parent.mkdir(parents=True, exist_ok=True)
+        if EXT_DST_DIR.exists():
+            shutil.rmtree(EXT_DST_DIR)
+        shutil.copytree(EXT_SRC_DIR, EXT_DST_DIR)
+        print(f"  [ok] Installed extension -> {EXT_DST_DIR}")
+        if has_gnome_ext:
+            res = run_cmd(["gnome-extensions", "enable", EXT_UUID])
+            if res.returncode == 0:
+                print(f"  [ok] Enabled {EXT_UUID}")
+            else:
+                print(f"  [info] Log out and back in once so GNOME Shell discovers {EXT_UUID}, then run: hush bar enable")
+        return 0
+
+    if action == "uninstall":
+        if has_gnome_ext:
+            run_cmd(["gnome-extensions", "disable", EXT_UUID])
+        if EXT_DST_DIR.exists():
+            shutil.rmtree(EXT_DST_DIR)
+            print(f"  [ok] Removed {EXT_DST_DIR}")
+        else:
+            print(f"  [info] Extension not installed at {EXT_DST_DIR}")
+        return 0
+
+    if not has_gnome_ext:
+        print("  [error] gnome-extensions CLI not found.", file=sys.stderr)
+        return 1
+
+    if action in ("enable", "disable"):
+        res = run_cmd(["gnome-extensions", action, EXT_UUID])
+        if res.returncode != 0:
+            print(f"  [warn] gnome-extensions {action} failed: {res.stderr.strip() or res.stdout.strip()}", file=sys.stderr)
+            return 1
+        print(f"  [ok] {EXT_UUID} -> {action}d")
+        return 0
+
+    # status
+    installed = EXT_DST_DIR.exists()
+    print(f"Extension      : {EXT_UUID} ({'installed' if installed else 'not installed'})")
+    if installed:
+        res = run_cmd(["gnome-extensions", "info", EXT_UUID])
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                if line.strip().startswith(("State:", "Enabled:")):
+                    print(f"  {line.strip()}")
+        else:
+            print("  State: not yet loaded by GNOME Shell (log out and back in)")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="hush",
@@ -389,6 +451,15 @@ def main() -> int:
     p_gpu = sub.add_parser("gpu", help="Show or switch GPU mode via supergfxctl")
     p_gpu.add_argument("mode", nargs="?", choices=["integrated", "hybrid"], help="Target GPU mode")
 
+    p_bar = sub.add_parser("bar", help="Manage the GNOME top-bar power indicator extension")
+    p_bar.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=["install", "uninstall", "enable", "disable", "status"],
+        help="Extension action (default: status)",
+    )
+
     args = parser.parse_args()
     handlers = {
         "status": cmd_status,
@@ -398,6 +469,7 @@ def main() -> int:
         "off": cmd_off,
         "toggle": cmd_toggle,
         "gpu": cmd_gpu,
+        "bar": cmd_bar,
     }
     return handlers[args.command](args)
 
