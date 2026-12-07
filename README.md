@@ -41,7 +41,24 @@ When you run `hush off`, it restores your previous settings.
 ./hush.py gpu
 ./hush.py gpu integrated
 ./hush.py gpu hybrid
+
+# Install and manage the GNOME top-bar power indicator extension
+./hush.py bar install
+./hush.py bar status
+./hush.py bar enable
+./hush.py bar disable
+./hush.py bar uninstall
 ```
+
+## GNOME Top Bar Indicator
+
+`hush bar install` installs a lightweight GNOME Shell extension (`hush@komovaar`) that displays live total wattage in the top bar (e.g. `15.2W`) and opens a dropdown menu on click with:
+- Total power draw, battery percentage, and ETA
+- APU/GPU package power (via `amdgpu` hwmon)
+- CPU % and RAM usage
+- Current Hush mode status and a quick toggle button
+
+> On Wayland, log out and back in once after `hush bar install` so GNOME Shell discovers the new extension, then run `hush bar enable`.
 
 ## Optional: Install to PATH
 

@@ -8,6 +8,7 @@ Usage:
     hush on [--brightness 25] [--gpu] [--no-display] [--no-cpu]
     hush off [--gpu]
     hush toggle
+    hush apply [--on-login]
     hush gpu [integrated|hybrid]
     hush bar [install|uninstall|enable|disable|status]
 """
@@ -24,6 +25,7 @@ from pathlib import Path
 
 STATE_DIR = Path.home() / ".local" / "state" / "hush"
 STATE_FILE = STATE_DIR / "state.json"
+AUTOSTART_FILE = Path.home() / ".config" / "autostart" / "hush-apply.desktop"
 
 EXT_UUID = "hush@komovaar"
 EXT_SRC_DIR = Path(__file__).resolve().parent / "gnome-extension" / EXT_UUID
@@ -47,21 +49,25 @@ def read_text(path: Path) -> str | None:
         return None
 
 
-def write_sysfs(path: Path, value: str) -> bool:
+def write_sysfs(path: Path, value: str, allow_sudo: bool = True) -> bool:
     """Write to a sysfs file, falling back to sudo tee if needed."""
+    if read_text(path) == value:
+        return True
     try:
         path.write_text(f"{value}\n")
         return True
     except PermissionError:
+        cmd = ["sudo", "tee", str(path)] if allow_sudo else ["sudo", "-n", "tee", str(path)]
         res = subprocess.run(
-            ["sudo", "tee", str(path)],
+            cmd,
             input=f"{value}\n",
             text=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
         if res.returncode != 0:
-            print(f"  [warn] Failed to write {path}: {res.stderr.strip()}", file=sys.stderr)
+            if allow_sudo:
+                print(f"  [warn] Failed to write {path}: {res.stderr.strip()}", file=sys.stderr)
             return False
         return True
     except OSError as e:
@@ -90,11 +96,13 @@ def get_tuned_profile() -> str | None:
     return None
 
 
-def set_tuned_profile(profile: str) -> bool:
+def set_tuned_profile(profile: str, allow_sudo: bool = True) -> bool:
     if not shutil.which("tuned-adm"):
         return False
+    if get_tuned_profile() == profile:
+        return True
     res = run_cmd(["tuned-adm", "profile", profile])
-    if res.returncode != 0:
+    if res.returncode != 0 and allow_sudo:
         res = run_cmd(["sudo", "tuned-adm", "profile", profile])
     if res.returncode != 0:
         print(f"  [warn] tuned-adm failed: {res.stderr.strip()}", file=sys.stderr)
@@ -164,20 +172,31 @@ def get_brightness() -> tuple[int, int] | None:
     return None
 
 
-def set_brightness_percent(pct: int) -> bool:
+def set_brightness_percent(pct: int, allow_sudo: bool = True) -> bool:
     br = get_brightness()
     if not br:
         return False
     _, mx = br
     pct = max(5, min(100, pct))
     target = int(mx * pct / 100)
-    return write_sysfs(BACKLIGHT_DIR / "brightness", str(target))
+    return set_brightness_raw(target, allow_sudo=allow_sudo)
 
 
-def set_brightness_raw(val: int) -> bool:
+def set_brightness_raw(val: int, allow_sudo: bool = True) -> bool:
     if not (BACKLIGHT_DIR / "brightness").exists():
         return False
-    return write_sysfs(BACKLIGHT_DIR / "brightness", str(val))
+    # Prefer logind D-Bus SetBrightness so no sudo prompt is needed in user sessions.
+    if shutil.which("gdbus"):
+        res = run_cmd([
+            "gdbus", "call", "--system",
+            "--dest", "org.freedesktop.login1",
+            "--object-path", "/org/freedesktop/login1/session/auto",
+            "--method", "org.freedesktop.login1.Session.SetBrightness",
+            "backlight", BACKLIGHT_DIR.name, str(val),
+        ])
+        if res.returncode == 0:
+            return True
+    return write_sysfs(BACKLIGHT_DIR / "brightness", str(val), allow_sudo=allow_sudo)
 
 
 def load_state() -> dict:
@@ -275,6 +294,54 @@ def cmd_watch(args: argparse.Namespace) -> int:
         return 0
 
 
+def install_autostart() -> None:
+    AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+    script_path = Path(__file__).resolve()
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Hush Low-Power Apply\n"
+        f"Exec={sys.executable} {script_path} apply --on-login\n"
+        "Hidden=false\n"
+        "NoDisplay=true\n"
+        "X-GNOME-Autostart-enabled=true\n"
+    )
+    AUTOSTART_FILE.write_text(content)
+
+
+def remove_autostart() -> None:
+    try:
+        AUTOSTART_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def apply_low_power(
+    no_cpu: bool = False,
+    no_display: bool = False,
+    brightness: int | None = 25,
+    allow_sudo: bool = True,
+    display_retries: int = 1,
+) -> None:
+    if not no_cpu:
+        if BOOST_FILE.exists():
+            if write_sysfs(BOOST_FILE, "0", allow_sudo=allow_sudo):
+                print("  [ok] CPU Turbo Boost -> OFF")
+        if set_tuned_profile("powersave", allow_sudo=allow_sudo):
+            print("  [ok] Tuned profile -> powersave")
+
+    if not no_display:
+        for attempt in range(display_retries):
+            if set_display_mode(LOW_MODE):
+                print(f"  [ok] Display -> {LOW_MODE}")
+                break
+            if attempt + 1 < display_retries:
+                time.sleep(1.0)
+        if brightness is not None:
+            if set_brightness_percent(brightness, allow_sudo=allow_sudo):
+                print(f"  [ok] Brightness -> {brightness}%")
+
+
 def cmd_on(args: argparse.Namespace) -> int:
     state = load_state()
     if not state.get("active"):
@@ -289,28 +356,42 @@ def cmd_on(args: argparse.Namespace) -> int:
     else:
         state["active"] = True
 
+    state["no_cpu"] = bool(args.no_cpu)
+    state["no_display"] = bool(args.no_display)
+    state["target_brightness"] = args.brightness if not args.no_display else None
+
     print("Enabling low-power mode...")
-
-    if not args.no_cpu:
-        if BOOST_FILE.exists():
-            if write_sysfs(BOOST_FILE, "0"):
-                print("  [ok] CPU Turbo Boost -> OFF")
-        if set_tuned_profile("powersave"):
-            print("  [ok] Tuned profile -> powersave")
-
-    if not args.no_display:
-        if set_display_mode(LOW_MODE):
-            print(f"  [ok] Display -> {LOW_MODE}")
-        if args.brightness is not None:
-            if set_brightness_percent(args.brightness):
-                print(f"  [ok] Brightness -> {args.brightness}%")
+    apply_low_power(
+        no_cpu=args.no_cpu,
+        no_display=args.no_display,
+        brightness=args.brightness,
+        allow_sudo=True,
+    )
 
     if args.gpu:
         state["prev_gpu"] = get_gpu_mode() or "Hybrid"
         set_gpu_mode("Integrated")
 
     save_state(state)
+    install_autostart()
     print(f"Power Usage    : {format_power_line(get_power_info())}")
+    return 0
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    state = load_state()
+    if not state.get("active"):
+        return 0
+    if args.on_login:
+        # Give GNOME Shell / Mutter and gsd-power a moment to finish session startup.
+        time.sleep(1.5)
+    apply_low_power(
+        no_cpu=bool(state.get("no_cpu", False)),
+        no_display=bool(state.get("no_display", False)),
+        brightness=state.get("target_brightness", 25),
+        allow_sudo=not args.on_login,
+        display_retries=3 if args.on_login else 1,
+    )
     return 0
 
 
@@ -342,6 +423,7 @@ def cmd_off(args: argparse.Namespace) -> int:
 
     state["active"] = False
     save_state(state)
+    remove_autostart()
     print(f"Power Usage    : {format_power_line(get_power_info())}")
     return 0
 
@@ -448,6 +530,9 @@ def main() -> int:
     p_tog.add_argument("--no-display", action="store_true", help="Skip display changes when turning on")
     p_tog.add_argument("--no-cpu", action="store_true", help="Skip CPU changes when turning on")
 
+    p_apply = sub.add_parser("apply", help="Re-apply active low-power settings (e.g. after login)")
+    p_apply.add_argument("--on-login", action="store_true", help="Wait briefly for GNOME session startup and avoid sudo prompts")
+
     p_gpu = sub.add_parser("gpu", help="Show or switch GPU mode via supergfxctl")
     p_gpu.add_argument("mode", nargs="?", choices=["integrated", "hybrid"], help="Target GPU mode")
 
@@ -468,6 +553,7 @@ def main() -> int:
         "on": cmd_on,
         "off": cmd_off,
         "toggle": cmd_toggle,
+        "apply": cmd_apply,
         "gpu": cmd_gpu,
         "bar": cmd_bar,
     }
