@@ -56,7 +56,7 @@ When you run `hush off`, it restores your previous settings.
 - Total power draw, battery percentage, and ETA
 - APU/GPU package power (via `amdgpu` hwmon)
 - CPU % and RAM usage
-- Current Hush mode status and a quick toggle button
+- Current Hush mode status, GPU mode (via `supergfxctl`), and a quick toggle button (switches GPU mode via `--gpu` and shows a logout/reboot popup dialog when required)
 
 > On Wayland, log out and back in once after `hush bar install` so GNOME Shell discovers the new extension, then run `hush bar enable`.
 

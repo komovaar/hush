@@ -119,6 +119,17 @@ def get_gpu_mode() -> str | None:
     return None
 
 
+def get_pending_gpu_mode() -> str | None:
+    if not shutil.which("supergfxctl"):
+        return None
+    res = run_cmd(["supergfxctl", "-P"])
+    if res.returncode == 0:
+        val = res.stdout.strip()
+        if val and val.lower() not in ("none", "unknown"):
+            return val
+    return None
+
+
 def set_gpu_mode(mode: str) -> bool:
     if not shutil.which("supergfxctl"):
         print("  [warn] supergfxctl not found; skipping GPU mode change.", file=sys.stderr)
@@ -126,14 +137,27 @@ def set_gpu_mode(mode: str) -> bool:
     # supergfxctl expects capitalized mode names: Integrated, Hybrid, AsusMuxDgpu, etc.
     norm = mode.strip().capitalize()
     current = get_gpu_mode()
-    if current and current.lower() == norm.lower():
+    pending = get_pending_gpu_mode()
+    effective_pending = (
+        pending if (pending and (not current or pending.lower() != current.lower())) else None
+    )
+    if current and current.lower() == norm.lower() and not effective_pending:
         print(f"  [ok] GPU mode already {current}")
+        return True
+    if effective_pending and effective_pending.lower() == norm.lower():
+        print(f"  [ok] GPU mode -> {norm} already pending (log out and back in to apply)")
         return True
     res = run_cmd(["supergfxctl", "-m", norm])
     if res.returncode != 0:
         print(f"  [warn] supergfxctl failed: {res.stderr.strip() or res.stdout.strip()}", file=sys.stderr)
         return False
-    print(f"  [ok] GPU mode -> {norm} (log out and back in to apply)")
+    out_lower = res.stdout.strip().lower()
+    if "no action required" in out_lower:
+        print(f"  [ok] GPU mode -> {norm} (no logout required)")
+    elif "reboot" in out_lower:
+        print(f"  [ok] GPU mode -> {norm} (reboot to apply)")
+    else:
+        print(f"  [ok] GPU mode -> {norm} (log out and back in to apply)")
     return True
 
 
@@ -255,7 +279,13 @@ def cmd_status(_args: argparse.Namespace) -> int:
     gov = read_text(GOV_FILE) or "?"
     epp = read_text(EPP_FILE) or "?"
     tuned = get_tuned_profile() or "n/a"
-    gpu_mode = get_gpu_mode() or "n/a"
+    gpu_mode = get_gpu_mode()
+    if gpu_mode:
+        pending_gpu = get_pending_gpu_mode()
+        if pending_gpu and pending_gpu.lower() != gpu_mode.lower():
+            gpu_mode = f"{gpu_mode} (pending: {pending_gpu})"
+    else:
+        gpu_mode = "n/a"
     br = get_brightness()
     br_str = f"{round(100 * br[0] / br[1])}%" if br else "n/a"
     mode = get_display_mode() or "n/a"
@@ -369,8 +399,9 @@ def cmd_on(args: argparse.Namespace) -> int:
     )
 
     if args.gpu:
-        state["prev_gpu"] = get_gpu_mode() or "Hybrid"
-        set_gpu_mode("Integrated")
+        prev_gpu = state.get("prev_gpu") or get_gpu_mode() or "Hybrid"
+        if set_gpu_mode("Integrated"):
+            state["prev_gpu"] = prev_gpu
 
     save_state(state)
     install_autostart()
@@ -418,8 +449,9 @@ def cmd_off(args: argparse.Namespace) -> int:
             print("  [ok] Brightness -> restored")
 
     if getattr(args, "gpu", False) or state.get("prev_gpu"):
-        prev_gpu = state.pop("prev_gpu", "Hybrid")
-        set_gpu_mode(prev_gpu)
+        prev_gpu = state.get("prev_gpu", "Hybrid")
+        if set_gpu_mode(prev_gpu):
+            state.pop("prev_gpu", None)
 
     state["active"] = False
     save_state(state)
@@ -434,7 +466,9 @@ def cmd_gpu(args: argparse.Namespace) -> int:
         if mode is None:
             print("GPU Mode       : n/a (supergfxctl not installed or supergfxd not running)")
             return 1
-        print(f"GPU Mode       : {mode}")
+        pending = get_pending_gpu_mode()
+        pending_str = f" (pending: {pending})" if pending and pending.lower() != mode.lower() else ""
+        print(f"GPU Mode       : {mode}{pending_str}")
         return 0
     return 0 if set_gpu_mode(args.mode) else 1
 

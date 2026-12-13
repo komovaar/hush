@@ -4,7 +4,9 @@ import GLib from 'gi://GLib';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Dialog from 'resource:///org/gnome/shell/ui/dialog.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
@@ -125,10 +127,40 @@ function readHushActive() {
     }
 }
 
+function runCommandAsync(argv, cancellable = null) {
+    return new Promise((resolve, reject) => {
+        try {
+            const proc = Gio.Subprocess.new(
+                argv,
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+            );
+            proc.communicate_utf8_async(null, cancellable, (subprocess, result) => {
+                try {
+                    const [, stdout, stderr] = subprocess.communicate_utf8_finish(result);
+                    resolve({
+                        ok: subprocess.get_successful(),
+                        stdout: stdout || '',
+                        stderr: stderr || '',
+                    });
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        } catch (e) {
+            reject(e);
+        }
+    });
+}
+
 export default class HushExtension extends Extension {
     enable() {
         this._prevCpu = readCpuTimes();
         this._amdgpuPowerPath = findAmdgpuPowerPath();
+        this._hasSupergfxctl = Boolean(GLib.find_program_in_path('supergfxctl'));
+        this._cancellable = new Gio.Cancellable();
+        this._toggling = false;
+        this._gpuReqId = 0;
+        this._activeDialog = null;
 
         this._indicator = new PanelMenu.Button(0.0, 'Hush Power Monitor', false);
 
@@ -154,13 +186,27 @@ export default class HushExtension extends Extension {
         this._hushStatusItem = new PopupMenu.PopupMenuItem('Hush Mode: OFF', {reactive: false});
         this._indicator.menu.addMenuItem(this._hushStatusItem);
 
+        if (this._hasSupergfxctl) {
+            this._gpuItem = new PopupMenu.PopupMenuItem('GPU Mode: --', {reactive: false});
+            this._indicator.menu.addMenuItem(this._gpuItem);
+        } else {
+            this._gpuItem = null;
+        }
+
         this._toggleItem = new PopupMenu.PopupMenuItem('Toggle Hush Mode');
         this._toggleItem.connect('activate', () => this._runHushToggle());
         this._indicator.menu.addMenuItem(this._toggleItem);
 
+        this._menuOpenId = this._indicator.menu.connect('open-state-changed', (_menu, isOpen) => {
+            if (isOpen && this._hasSupergfxctl)
+                this._refreshGpu();
+        });
+
         Main.panel.addToStatusArea(this.uuid, this._indicator);
 
         this._refresh();
+        if (this._hasSupergfxctl)
+            this._refreshGpu();
         this._timerId = GLib.timeout_add_seconds(
             GLib.PRIORITY_DEFAULT,
             POLL_INTERVAL_SEC,
@@ -176,12 +222,27 @@ export default class HushExtension extends Extension {
             GLib.Source.remove(this._timerId);
             this._timerId = null;
         }
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
+        if (this._activeDialog) {
+            this._activeDialog.close();
+            this._activeDialog = null;
+        }
+        if (this._menuOpenId && this._indicator) {
+            this._indicator.menu.disconnect(this._menuOpenId);
+            this._menuOpenId = null;
+        }
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
         }
         this._prevCpu = null;
         this._amdgpuPowerPath = null;
+        this._gpuItem = null;
+        this._hasSupergfxctl = false;
+        this._toggling = false;
     }
 
     _refresh() {
@@ -227,20 +288,162 @@ export default class HushExtension extends Extension {
         this._toggleItem.label.set_text(active ? 'Disable Hush Mode' : 'Enable Hush Mode');
     }
 
-    _runHushToggle() {
+    async _refreshGpu() {
+        if (!this._hasSupergfxctl || !this._gpuItem || !this._cancellable)
+            return;
+        const reqId = ++this._gpuReqId;
+        try {
+            const [curRes, pendRes] = await Promise.all([
+                runCommandAsync(['supergfxctl', '-g'], this._cancellable),
+                runCommandAsync(['supergfxctl', '-P'], this._cancellable),
+            ]);
+            if (!this._indicator || !this._gpuItem || reqId !== this._gpuReqId)
+                return;
+            const current = curRes.ok ? curRes.stdout.trim() : '';
+            const rawPending = pendRes.ok ? pendRes.stdout.trim() : '';
+            const pending =
+                rawPending &&
+                !['none', 'unknown'].includes(rawPending.toLowerCase()) &&
+                rawPending.toLowerCase() !== current.toLowerCase()
+                    ? rawPending
+                    : '';
+            if (!current)
+                this._gpuItem.label.set_text('GPU Mode: n/a');
+            else if (pending)
+                this._gpuItem.label.set_text(`GPU Mode: ${current} → ${pending} (re-login)`);
+            else
+                this._gpuItem.label.set_text(`GPU Mode: ${current}`);
+        } catch (e) {
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                logError(e, 'HushExtension: failed to query GPU mode');
+        }
+    }
+
+    async _runHushToggle() {
+        if (this._toggling)
+            return;
+        this._toggling = true;
         const hushBin =
             GLib.find_program_in_path('hush') ||
             GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'hush']);
         try {
-            const proc = Gio.Subprocess.new(
-                [hushBin, 'toggle'],
-                Gio.SubprocessFlags.NONE
+            const {ok, stdout, stderr} = await runCommandAsync(
+                [hushBin, 'toggle', '--gpu'],
+                this._cancellable
             );
-            proc.wait_async(null, () => {
-                this._refresh();
-            });
+            if (!this._indicator)
+                return;
+            this._refresh();
+            if (this._hasSupergfxctl)
+                this._refreshGpu();
+            this._notifyGpuChange(stdout, stderr, ok);
         } catch (e) {
-            logError(e, 'HushExtension: failed to run hush toggle');
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
+                logError(e, 'HushExtension: failed to run hush toggle');
+                Main.notify('Hush Mode', `Failed to toggle hush mode: ${e.message}`);
+            }
+        } finally {
+            this._toggling = false;
         }
+    }
+
+    _notifyGpuChange(stdout, stderr, ok = true) {
+        const gpuChange = stdout.match(/GPU mode -> (\S+)(.*)/);
+        if (gpuChange) {
+            const targetMode = gpuChange[1];
+            const detail = gpuChange[2] || '';
+            if (/log out/i.test(detail)) {
+                this._showGpuActionDialog({
+                    title: 'Log Out to Switch GPU',
+                    description: `GPU mode has been set to ${targetMode}. Log out and back in to apply the change.`,
+                    actionLabel: 'Log Out',
+                    onConfirm: () => this._triggerSessionAction('logout'),
+                });
+                return;
+            }
+            if (/reboot/i.test(detail)) {
+                this._showGpuActionDialog({
+                    title: 'Reboot to Switch GPU',
+                    description: `GPU mode has been set to ${targetMode}. Reboot to apply the change.`,
+                    actionLabel: 'Reboot',
+                    onConfirm: () => this._triggerSessionAction('reboot'),
+                });
+                return;
+            }
+        }
+
+        const gpuWarn = stderr.match(/\[warn\]\s*(supergfxctl[^\n]*)/i);
+        if (gpuWarn) {
+            Main.notify('Hush Mode', `GPU switch warning: ${gpuWarn[1]}`);
+            return;
+        }
+
+        if (!ok) {
+            const errMsg = stderr.trim() || 'hush toggle exited with an error';
+            Main.notify('Hush Mode', `Failed to toggle hush mode: ${errMsg}`);
+        }
+    }
+
+    _showGpuActionDialog({title, description, actionLabel, onConfirm}) {
+        if (this._activeDialog) {
+            this._activeDialog.close();
+            this._activeDialog = null;
+        }
+        if (this._indicator?.menu)
+            this._indicator.menu.close();
+
+        const dialog = new ModalDialog.ModalDialog({destroyOnClose: true});
+        const content = new Dialog.MessageDialogContent({title, description});
+        dialog.contentLayout.add_child(content);
+        dialog.setButtons([
+            {
+                label: 'Later',
+                action: () => dialog.close(),
+                key: Clutter.KEY_Escape,
+            },
+            {
+                label: actionLabel,
+                action: () => {
+                    dialog.close();
+                    onConfirm();
+                },
+            },
+        ]);
+        dialog.connect('destroy', () => {
+            if (this._activeDialog === dialog)
+                this._activeDialog = null;
+        });
+
+        this._activeDialog = dialog;
+        if (!dialog.open()) {
+            this._activeDialog = null;
+            dialog.destroy();
+            Main.notify(title, description);
+        }
+    }
+
+    _triggerSessionAction(action) {
+        const isReboot = action === 'reboot';
+        const method = isReboot ? 'Reboot' : 'Logout';
+        const params = isReboot ? null : new GLib.Variant('(u)', [1]);
+        Gio.DBus.session.call(
+            'org.gnome.SessionManager',
+            '/org/gnome/SessionManager',
+            'org.gnome.SessionManager',
+            method,
+            params,
+            null,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (e) {
+                    logError(e, `HushExtension: SessionManager.${method} failed`);
+                    Main.notify('Hush Mode', `Could not ${action} automatically: ${e.message}`);
+                }
+            }
+        );
     }
 }
